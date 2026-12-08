@@ -1,0 +1,12 @@
+FieldLens Synthetic Field Check-in Report
+=========================================
+Assignment ID: ASN-102
+Area: Area B - Riverbank
+Enumerator: Enumerator-02
+Date: 2026-12-08
+Reported Completed Households: 72 / 100
+
+Summary Notes:
+- Completed blocks B1, B2, and B3 along the northern riverbank road.
+- 28 households remaining in block B4 (scheduled for tomorrow morning).
+- Synthetic test file (no real personal information).
