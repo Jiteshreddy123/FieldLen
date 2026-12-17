@@ -14,8 +14,7 @@ import {
   fetchHealth,
   fetchQualityWarnings,
   fetchSummary,
-  requestPresignedUpload,
-  uploadFileDirectToS3,
+  uploadAttachment,
 } from "@/lib/api";
 
 type Role = "enumerator" | "supervisor";
@@ -131,23 +130,12 @@ export default function HomePage() {
     try {
       setSubmitting(true);
       let attachmentKey: string | null = null;
-      let uploadModeNote = "";
+      let uploadNote = "";
 
       if (selectedFile) {
-        const contentType = selectedFile.type || "image/jpeg";
-        const presign = await requestPresignedUpload({
-          assignment_id: selectedAssignmentId,
-          filename: selectedFile.name,
-          content_type: contentType,
-        });
-
-        if (presign.mode === "s3" && presign.upload_url) {
-          await uploadFileDirectToS3(presign.upload_url, selectedFile);
-          uploadModeNote = `Uploaded directly to S3 (${presign.object_key}).`;
-        } else {
-          uploadModeNote = `Recorded mock attachment key (${presign.object_key}) in local mode.`;
-        }
-        attachmentKey = presign.object_key;
+        const uploaded = await uploadAttachment(selectedAssignmentId, selectedFile);
+        attachmentKey = uploaded.object_key;
+        uploadNote = `Uploaded ${uploaded.filename} (${uploaded.size_bytes} bytes).`;
       }
 
       const created = await createCheckIn({
@@ -159,7 +147,7 @@ export default function HomePage() {
       });
 
       setSubmitMessage(
-        `Check-in ${created.checkin_id} saved for ${created.area_name}. ${uploadModeNote}`.trim()
+        `Check-in ${created.checkin_id} saved to SQLite for ${created.area_name}. ${uploadNote}`.trim()
       );
       setNotes("");
       setSelectedFile(null);
@@ -190,13 +178,13 @@ export default function HomePage() {
               <h1 className="text-xl font-semibold tracking-tight">FieldLens</h1>
               {health && (
                 <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
-                  API {health.status.toUpperCase()} · {health.data_backend}
+                  API {health.status.toUpperCase()} · {health.storage}
                   {health.llm_provider ? ` · ${health.llm_provider}` : ""}
                 </span>
               )}
             </div>
             <p className="mt-1 text-sm text-slate-500">
-              Agentic Field Operations Monitoring Platform
+              Open-Source Agentic Field Operations Monitoring Platform
             </p>
           </div>
 
@@ -243,8 +231,7 @@ export default function HomePage() {
             <p className="font-semibold">Backend Connection Error</p>
             <p className="mt-1">{error}</p>
             <p className="mt-2 text-xs text-rose-700">
-              Ensure FastAPI is running on <code>http://localhost:8000</code> and
-              check AWS credentials if <code>DATA_BACKEND=aws</code>.
+              Ensure FastAPI is running on <code>http://localhost:8000</code>.
             </p>
           </div>
         )}
@@ -328,9 +315,8 @@ export default function HomePage() {
             <section className="h-fit rounded-xl border border-slate-200 bg-white p-5">
               <h2 className="text-lg font-semibold">Submit Field Check-in</h2>
               <p className="mt-1 text-xs text-slate-500">
-                Attachments upload directly to S3 via a presigned URL; check-in
-                metadata saves to{" "}
-                {health?.data_backend === "aws" ? "DynamoDB" : "local store"}.
+                Records persist in SQLite; uploaded photos/reports save to local
+                backend storage.
               </p>
 
               <form onSubmit={handleCheckInSubmit} className="mt-4 space-y-4">

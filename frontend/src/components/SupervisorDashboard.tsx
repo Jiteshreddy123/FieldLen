@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { FormEvent, useState } from "react";
 import {
   Assignment,
   CheckIn,
@@ -8,6 +8,8 @@ import {
   DataQualityWarning,
   OperationsBriefResponse,
   generateOperationsBrief,
+  getAttachmentUrl,
+  searchCheckIns,
 } from "@/lib/api";
 
 interface SupervisorDashboardProps {
@@ -37,6 +39,30 @@ export default function SupervisorDashboard({
   const [briefLoading, setBriefLoading] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
 
+  // OpenSearch check-in search state
+  const [searchTerm, setSearchTerm] = useState("");
+  const [filteredCheckins, setFilteredCheckins] = useState<CheckIn[] | null>(null);
+  const [searchEngine, setSearchEngine] = useState<string | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+
+  async function handleSearchCheckins(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const q = searchTerm.trim();
+    if (!q) {
+      setFilteredCheckins(null);
+      setSearchEngine(null);
+      return;
+    }
+    try {
+      setSearchLoading(true);
+      const res = await searchCheckIns(q);
+      setFilteredCheckins(res.results);
+      setSearchEngine(res.engine);
+    } finally {
+      setSearchLoading(false);
+    }
+  }
+
   async function handleGenerateBrief() {
     try {
       setBriefLoading(true);
@@ -60,7 +86,8 @@ export default function SupervisorDashboard({
         <div>
           <h2 className="text-lg font-semibold">Supervisor Overview</h2>
           <p className="text-sm text-slate-500">
-            Live progress rollup, automated data-quality flags, and Strands multi-agent briefing ({summary.data_backend} backend).
+            Live SQLite progress rollup, automated data-quality flags, FTS5
+            search, and Strands multi-agent briefing ({summary.storage}).
           </p>
         </div>
       </div>
@@ -326,9 +353,49 @@ export default function SupervisorDashboard({
         )}
       </section>
 
-      {/* Recent Check-ins Table */}
+      {/* Recent Check-ins Table + OpenSearch Search */}
       <section className="rounded-xl border border-slate-200 bg-white p-5">
-        <h3 className="font-semibold text-slate-900">Recent Check-ins</h3>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h3 className="font-semibold text-slate-900">Recent Check-ins</h3>
+            {searchEngine && (
+              <p className="text-xs text-slate-500">
+                Showing {filteredCheckins?.length ?? 0} match(es) via{" "}
+                <code>{searchEngine}</code>
+              </p>
+            )}
+          </div>
+          <form onSubmit={handleSearchCheckins} className="flex gap-2">
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search notes, area, or CHK-ID..."
+              aria-label="Search check-ins"
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={searchLoading}
+              className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              {searchLoading ? "Searching..." : "Search"}
+            </button>
+            {filteredCheckins && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchTerm("");
+                  setFilteredCheckins(null);
+                  setSearchEngine(null);
+                }}
+                className="rounded-lg px-2 py-1.5 text-xs text-slate-500 hover:text-slate-800"
+              >
+                Clear
+              </button>
+            )}
+          </form>
+        </div>
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-200 text-xs text-slate-500">
@@ -342,7 +409,7 @@ export default function SupervisorDashboard({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {checkins.map((item) => (
+              {(filteredCheckins ?? checkins).map((item) => (
                 <tr key={item.checkin_id}>
                   <td className="py-2.5 pr-4 font-mono text-xs text-slate-600">
                     {item.checkin_id}
@@ -355,7 +422,22 @@ export default function SupervisorDashboard({
                     {item.completed_households} / {item.total_assigned_households}
                   </td>
                   <td className="py-2.5 pr-4 font-mono text-xs text-slate-500">
-                    {item.attachment_key ?? "—"}
+                    {item.attachment_key ? (
+                      item.attachment_key.startsWith("uploads/synthetic/") ? (
+                        <span>{item.attachment_key}</span>
+                      ) : (
+                        <a
+                          href={getAttachmentUrl(item.attachment_key)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-sky-700 underline hover:text-sky-900"
+                        >
+                          {item.attachment_key}
+                        </a>
+                      )
+                    ) : (
+                      "—"
+                    )}
                   </td>
                   <td className="py-2.5 text-slate-600">
                     {item.notes?.trim() ? (

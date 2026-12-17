@@ -32,11 +32,11 @@ export interface CheckInCreateInput {
   attachment_key?: string | null;
 }
 
-export interface PresignUploadResponse {
-  upload_url: string | null;
+export interface UploadResponse {
   object_key: string;
-  expires_in: number;
-  mode: "s3" | "local_mock";
+  filename: string;
+  content_type: string;
+  size_bytes: number;
 }
 
 export interface DashboardSummary {
@@ -45,15 +45,22 @@ export interface DashboardSummary {
   overall_completion_pct: number;
   active_areas: number;
   delayed_areas: string[];
-  data_backend: string;
+  storage: string;
 }
 
 export interface HealthStatus {
   status: string;
   service: string;
   environment: string;
-  data_backend: string;
+  storage: string;
   llm_provider?: string;
+}
+
+export interface CheckInSearchResponse {
+  query: string;
+  engine: "sqlite_fts5" | "sqlite_all";
+  total: number;
+  results: CheckIn[];
 }
 
 export interface DataQualityWarning {
@@ -87,7 +94,7 @@ export interface AgentTraceStep {
 
 export interface OperationsBriefResponse {
   query: string;
-  provider_used: "gemini" | "bedrock" | "mock_fallback";
+  provider_used: "gemini" | "mock_fallback";
   model_id: string;
   fallback_reason: string | null;
   executive_summary: string;
@@ -147,6 +154,11 @@ export function fetchQualityWarnings(): Promise<DataQualityWarning[]> {
   return apiRequest<DataQualityWarning[]>("/api/quality-warnings");
 }
 
+export function searchCheckIns(query: string): Promise<CheckInSearchResponse> {
+  const qs = encodeURIComponent(query);
+  return apiRequest<CheckInSearchResponse>(`/api/search?q=${qs}`);
+}
+
 export function generateOperationsBrief(
   query: string
 ): Promise<OperationsBriefResponse> {
@@ -156,34 +168,35 @@ export function generateOperationsBrief(
   });
 }
 
-export function requestPresignedUpload(params: {
-  assignment_id: string;
-  filename: string;
-  content_type: string;
-}): Promise<PresignUploadResponse> {
-  return apiRequest<PresignUploadResponse>("/api/uploads/presign", {
-    method: "POST",
-    body: JSON.stringify(params),
-  });
-}
-
-export async function uploadFileDirectToS3(
-  uploadUrl: string,
+export async function uploadAttachment(
+  assignmentId: string,
   file: File
-): Promise<void> {
-  const response = await fetch(uploadUrl, {
-    method: "PUT",
-    headers: {
-      "Content-Type": file.type || "application/octet-stream",
-    },
-    body: file,
+): Promise<UploadResponse> {
+  const formData = new FormData();
+  formData.append("assignment_id", assignmentId);
+  formData.append("file", file);
+
+  const response = await fetch(`${API_BASE_URL}/api/uploads`, {
+    method: "POST",
+    body: formData,
   });
 
   if (!response.ok) {
-    throw new Error(
-      `Direct S3 upload failed (${response.status}). Check S3 CORS policy and presigned URL expiration.`
-    );
+    let detail = `File upload failed (${response.status})`;
+    try {
+      const errBody = (await response.json()) as { detail?: string };
+      if (errBody?.detail) detail = errBody.detail;
+    } catch {
+      // keep status fallback
+    }
+    throw new Error(detail);
   }
+
+  return response.json() as Promise<UploadResponse>;
+}
+
+export function getAttachmentUrl(objectKey: string): string {
+  return `${API_BASE_URL}/api/uploads/file/${objectKey}`;
 }
 
 export function createCheckIn(payload: CheckInCreateInput): Promise<CheckIn> {

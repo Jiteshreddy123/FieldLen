@@ -12,26 +12,32 @@ class Settings(BaseSettings):
 
     app_name: str = "FieldLens API"
     app_env: str = "development"
-    data_backend: str = "local"  # "local" or "aws"
     cors_origins: str = "http://localhost:3000"
 
-    # AWS settings (Milestone 2+)
-    aws_profile: str | None = None
-    aws_region: str = "us-east-1"
-    s3_bucket_name: str = ""
-    dynamodb_table_name: str = "fieldlens-records"
+    # Real SQLite database & local disk uploads
+    sqlite_db_path: str = "data/fieldlens.db"
+    upload_dir: str = "uploads"
 
-    # LLM configuration (Milestone 3)
-    llm_provider: str = "mock"  # "gemini" | "bedrock" | "mock"
-    bedrock_model_id: str = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+    # Strands Agents LLM configuration
+    llm_provider: str = "gemini"  # "gemini" | "mock"
     llm_api_key: str = ""
-    llm_model_id: str = "gemini-2.5-flash"
+    llm_model_id: str = "gemini-3.5-flash-lite"
 
     model_config = SettingsConfigDict(
         env_file=(str(REPO_ROOT / ".env"), str(BACKEND_DIR / ".env")),
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def resolved_db_path(self) -> Path:
+        p = Path(self.sqlite_db_path)
+        return p if p.is_absolute() else BACKEND_DIR / p
+
+    @property
+    def resolved_upload_dir(self) -> Path:
+        p = Path(self.upload_dir)
+        return p if p.is_absolute() else BACKEND_DIR / p
 
     @property
     def cors_origin_list(self) -> list[str]:

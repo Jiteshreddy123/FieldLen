@@ -1,1 +1,1 @@
-"""AWS services package (Boto3 session, DynamoDB store, S3 presigner)."""
+"""Backend data storage and local file upload services."""

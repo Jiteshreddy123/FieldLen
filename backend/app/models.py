@@ -1,4 +1,4 @@
-"""Pydantic data models for FieldLens assignments, check-ins, and uploads."""
+"""Pydantic data models for FieldLens assignments, check-ins, search, and uploads."""
 
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -45,39 +45,21 @@ class CheckInCreate(BaseModel):
     attachment_key: str | None = Field(default=None, max_length=512)
 
 
-class PresignUploadRequest(BaseModel):
-    """Request body for generating an S3 presigned PUT URL."""
-
-    assignment_id: str = Field(min_length=1)
-    filename: str = Field(min_length=1, max_length=200)
-    content_type: str = Field(min_length=1, max_length=120)
-
-
-class PresignUploadResponse(BaseModel):
-    """Response containing the presigned upload URL and target object key."""
-
-    upload_url: str | None
-    object_key: str
-    expires_in: int
-    mode: Literal["s3", "local_mock"]
-
-
-class UploadVerifyResponse(BaseModel):
-    """Result of checking whether an attachment object exists in S3."""
+class UploadResponse(BaseModel):
+    """Metadata returned after saving an uploaded attachment on disk."""
 
     object_key: str
-    exists: bool
-    mode: Literal["s3", "local_mock"]
-    content_length: int | None = None
-    content_type: str | None = None
+    filename: str
+    content_type: str
+    size_bytes: int
 
 
 class SeedResponse(BaseModel):
-    """Summary returned after seeding synthetic records."""
+    """Summary returned after seeding synthetic records into SQLite."""
 
     assignments_seeded: int
     checkins_seeded: int
-    target_backend: str
+    storage: str
 
 
 class DashboardSummary(BaseModel):
@@ -88,4 +70,13 @@ class DashboardSummary(BaseModel):
     overall_completion_pct: float
     active_areas: int
     delayed_areas: list[str]
-    data_backend: str
+    storage: str
+
+
+class CheckInSearchResponse(BaseModel):
+    """Full-text search response backed by SQLite FTS5."""
+
+    query: str
+    engine: Literal["sqlite_fts5", "sqlite_all"]
+    total: int
+    results: list[CheckIn]

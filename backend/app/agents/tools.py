@@ -64,7 +64,7 @@ def compute_progress_metrics(settings: Settings) -> dict:
     )
 
     return {
-        "data_backend": settings.data_backend,
+        "storage": "sqlite",
         "overall_completion_pct": overall_pct,
         "total_completed_households": total_completed,
         "total_assigned_households": total_assigned,
@@ -171,7 +171,7 @@ def compute_data_quality_audit(settings: Settings) -> dict:
                 )
 
     return {
-        "data_backend": settings.data_backend,
+        "storage": "sqlite",
         "total_records_inspected": len(assignments) + len(checkins),
         "warning_count": len(warnings),
         "warnings": warnings,

@@ -1,16 +1,14 @@
-"""Data storage layer supporting local in-memory mode and Amazon DynamoDB."""
+"""Real SQLite persistence and SQLite FTS5 full-text search for FieldLens."""
 
+import re
+import sqlite3
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Protocol
+from pathlib import Path
 from uuid import uuid4
-
-from boto3.dynamodb.conditions import Key
 
 from app.config import Settings
 from app.data.synthetic_seed import get_seed_assignments, get_seed_checkins
 from app.models import Assignment, AssignmentStatus, CheckIn, CheckInCreate
-from app.services.aws_session import get_boto3_session
 
 
 def _utc_now_iso() -> str:
@@ -29,232 +27,280 @@ def _compute_status(
     return "delayed" if pct < target_pct else "on_track"
 
 
-def _to_dynamo_value(value: object) -> object:
-    """Convert Python floats to Decimal for DynamoDB serialization."""
-    if isinstance(value, float):
-        return Decimal(str(value))
-    if isinstance(value, dict):
-        return {k: _to_dynamo_value(v) for k, v in value.items()}
-    return value
+class SQLiteFieldStore:
+    """Persistent SQLite + FTS5 data store for assignments and check-ins."""
 
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._ensure_schema_and_seed()
 
-def _from_dynamo_item(item: dict) -> dict:
-    """Convert DynamoDB Decimal numbers back to standard Python int/float."""
-    cleaned: dict = {}
-    for key, val in item.items():
-        if isinstance(val, Decimal):
-            cleaned[key] = int(val) if val % 1 == 0 else float(val)
-        else:
-            cleaned[key] = val
-    return cleaned
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
 
+    def _ensure_schema_and_seed(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS assignments (
+                    assignment_id TEXT PRIMARY KEY,
+                    area_id TEXT NOT NULL,
+                    area_name TEXT NOT NULL,
+                    enumerator_name TEXT NOT NULL,
+                    assigned_households INTEGER NOT NULL,
+                    completed_households INTEGER NOT NULL,
+                    target_completion_pct REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    last_updated TEXT NOT NULL
+                );
 
-class FieldDataStore(Protocol):
-    """Interface implemented by both local and DynamoDB stores."""
+                CREATE TABLE IF NOT EXISTS checkins (
+                    checkin_id TEXT PRIMARY KEY,
+                    assignment_id TEXT NOT NULL,
+                    area_name TEXT NOT NULL,
+                    enumerator_name TEXT NOT NULL,
+                    completed_households INTEGER NOT NULL,
+                    total_assigned_households INTEGER NOT NULL,
+                    notes TEXT,
+                    attachment_key TEXT,
+                    submitted_at TEXT NOT NULL,
+                    FOREIGN KEY (assignment_id) REFERENCES assignments(assignment_id)
+                );
 
-    def list_assignments(self) -> list[Assignment]: ...
-
-    def list_checkins(self) -> list[CheckIn]: ...
-
-    def create_checkin(self, payload: CheckInCreate) -> CheckIn: ...
-
-    def seed_synthetic_data(self) -> tuple[int, int]: ...
-
-
-class LocalMemoryStore:
-    """In-memory synthetic store for fast local testing without AWS."""
-
-    def __init__(self) -> None:
-        self._assignments: list[Assignment] = get_seed_assignments()
-        self._checkins: list[CheckIn] = get_seed_checkins()
-
-    def list_assignments(self) -> list[Assignment]:
-        return [item.model_copy() for item in self._assignments]
-
-    def list_checkins(self) -> list[CheckIn]:
-        return sorted(
-            [item.model_copy() for item in self._checkins],
-            key=lambda c: c.submitted_at,
-            reverse=True,
-        )
-
-    def create_checkin(self, payload: CheckInCreate) -> CheckIn:
-        assignment = next(
-            (a for a in self._assignments if a.assignment_id == payload.assignment_id),
-            None,
-        )
-        if assignment is None:
-            raise KeyError(f"Assignment '{payload.assignment_id}' not found.")
-
-        now_iso = _utc_now_iso()
-        checkin = CheckIn(
-            checkin_id=f"CHK-{uuid4().hex[:6].upper()}",
-            assignment_id=assignment.assignment_id,
-            area_name=assignment.area_name,
-            enumerator_name=assignment.enumerator_name,
-            completed_households=payload.completed_households,
-            total_assigned_households=payload.total_assigned_households,
-            notes=payload.notes.strip() if payload.notes else None,
-            attachment_key=payload.attachment_key,
-            submitted_at=now_iso,
-        )
-        self._checkins.insert(0, checkin)
-
-        # Update the assignment's latest progress
-        assignment.completed_households = payload.completed_households
-        assignment.assigned_households = payload.total_assigned_households
-        assignment.status = _compute_status(
-            payload.completed_households,
-            payload.total_assigned_households,
-            assignment.target_completion_pct,
-        )
-        assignment.last_updated = now_iso
-        return checkin
-
-    def seed_synthetic_data(self) -> tuple[int, int]:
-        self._assignments = get_seed_assignments()
-        self._checkins = get_seed_checkins()
-        return len(self._assignments), len(self._checkins)
-
-
-class DynamoDBStore:
-    """Single-table DynamoDB store (pk + sk) using Boto3 resource API."""
-
-    def __init__(self, settings: Settings) -> None:
-        session = get_boto3_session(settings)
-        dynamodb = session.resource("dynamodb", region_name=settings.aws_region)
-        self._table = dynamodb.Table(settings.dynamodb_table_name)
-
-    def list_assignments(self) -> list[Assignment]:
-        response = self._table.query(
-            KeyConditionExpression=Key("pk").eq("ASSIGNMENT")
-        )
-        items = [_from_dynamo_item(raw) for raw in response.get("Items", [])]
-        return [
-            Assignment(
-                assignment_id=item["assignment_id"],
-                area_id=item["area_id"],
-                area_name=item["area_name"],
-                enumerator_name=item["enumerator_name"],
-                assigned_households=int(item["assigned_households"]),
-                completed_households=int(item["completed_households"]),
-                target_completion_pct=float(item["target_completion_pct"]),
-                status=item["status"],
-                last_updated=item["last_updated"],
+                CREATE VIRTUAL TABLE IF NOT EXISTS checkins_fts USING fts5(
+                    checkin_id UNINDEXED,
+                    assignment_id,
+                    area_name,
+                    enumerator_name,
+                    notes
+                );
+                """
             )
-            for item in items
-        ]
+            count = conn.execute("SELECT COUNT(*) FROM assignments").fetchone()[0]
+            if count == 0:
+                self._insert_seed_records(conn)
 
-    def list_checkins(self) -> list[CheckIn]:
-        response = self._table.query(
-            KeyConditionExpression=Key("pk").eq("CHECKIN"),
-            ScanIndexForward=False,  # Sort key starts with ISO timestamp -> newest first
-        )
-        items = [_from_dynamo_item(raw) for raw in response.get("Items", [])]
-        return [
-            CheckIn(
-                checkin_id=item["checkin_id"],
-                assignment_id=item["assignment_id"],
-                area_name=item["area_name"],
-                enumerator_name=item["enumerator_name"],
-                completed_households=int(item["completed_households"]),
-                total_assigned_households=int(item["total_assigned_households"]),
-                notes=item.get("notes"),
-                attachment_key=item.get("attachment_key"),
-                submitted_at=item["submitted_at"],
-            )
-            for item in items
-        ]
-
-    def create_checkin(self, payload: CheckInCreate) -> CheckIn:
-        existing = self._table.get_item(
-            Key={"pk": "ASSIGNMENT", "sk": payload.assignment_id}
-        ).get("Item")
-        if not existing:
-            raise KeyError(f"Assignment '{payload.assignment_id}' not found in DynamoDB.")
-
-        assignment_data = _from_dynamo_item(existing)
-        now_iso = _utc_now_iso()
-        checkin_id = f"CHK-{uuid4().hex[:6].upper()}"
-
-        checkin = CheckIn(
-            checkin_id=checkin_id,
-            assignment_id=assignment_data["assignment_id"],
-            area_name=assignment_data["area_name"],
-            enumerator_name=assignment_data["enumerator_name"],
-            completed_households=payload.completed_households,
-            total_assigned_households=payload.total_assigned_households,
-            notes=payload.notes.strip() if payload.notes else None,
-            attachment_key=payload.attachment_key,
-            submitted_at=now_iso,
-        )
-
-        # Write check-in item
-        checkin_item = _to_dynamo_value(
-            {
-                "pk": "CHECKIN",
-                "sk": f"{now_iso}#{checkin_id}",
-                **checkin.model_dump(),
-            }
-        )
-        self._table.put_item(Item=checkin_item)
-
-        # Update assignment progress attributes
-        new_status = _compute_status(
-            payload.completed_households,
-            payload.total_assigned_households,
-            float(assignment_data["target_completion_pct"]),
-        )
-        self._table.update_item(
-            Key={"pk": "ASSIGNMENT", "sk": payload.assignment_id},
-            UpdateExpression=(
-                "SET completed_households = :c, assigned_households = :a, "
-                "#st = :s, last_updated = :u"
-            ),
-            ExpressionAttributeNames={"#st": "status"},
-            ExpressionAttributeValues={
-                ":c": payload.completed_households,
-                ":a": payload.total_assigned_households,
-                ":s": new_status,
-                ":u": now_iso,
-            },
-        )
-        return checkin
-
-    def seed_synthetic_data(self) -> tuple[int, int]:
+    def _insert_seed_records(self, conn: sqlite3.Connection) -> tuple[int, int]:
         assignments = get_seed_assignments()
         checkins = get_seed_checkins()
 
-        with self._table.batch_writer() as batch:
-            for a in assignments:
-                batch.put_item(
-                    Item=_to_dynamo_value(
-                        {
-                            "pk": "ASSIGNMENT",
-                            "sk": a.assignment_id,
-                            **a.model_dump(),
-                        }
-                    )
+        conn.execute("DELETE FROM checkins_fts")
+        conn.execute("DELETE FROM checkins")
+        conn.execute("DELETE FROM assignments")
+
+        conn.executemany(
+            """
+            INSERT INTO assignments (
+                assignment_id, area_id, area_name, enumerator_name,
+                assigned_households, completed_households,
+                target_completion_pct, status, last_updated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    a.assignment_id,
+                    a.area_id,
+                    a.area_name,
+                    a.enumerator_name,
+                    a.assigned_households,
+                    a.completed_households,
+                    a.target_completion_pct,
+                    a.status,
+                    a.last_updated,
                 )
-            for c in checkins:
-                batch.put_item(
-                    Item=_to_dynamo_value(
-                        {
-                            "pk": "CHECKIN",
-                            "sk": f"{c.submitted_at}#{c.checkin_id}",
-                            **c.model_dump(),
-                        }
-                    )
+                for a in assignments
+            ],
+        )
+
+        conn.executemany(
+            """
+            INSERT INTO checkins (
+                checkin_id, assignment_id, area_name, enumerator_name,
+                completed_households, total_assigned_households,
+                notes, attachment_key, submitted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    c.checkin_id,
+                    c.assignment_id,
+                    c.area_name,
+                    c.enumerator_name,
+                    c.completed_households,
+                    c.total_assigned_households,
+                    c.notes,
+                    c.attachment_key,
+                    c.submitted_at,
                 )
+                for c in checkins
+            ],
+        )
+
+        conn.executemany(
+            """
+            INSERT INTO checkins_fts (
+                checkin_id, assignment_id, area_name, enumerator_name, notes
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    c.checkin_id,
+                    c.assignment_id,
+                    c.area_name,
+                    c.enumerator_name,
+                    c.notes or "",
+                )
+                for c in checkins
+            ],
+        )
 
         return len(assignments), len(checkins)
 
+    def list_assignments(self) -> list[Assignment]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM assignments ORDER BY assignment_id ASC"
+            ).fetchall()
+        return [Assignment(**dict(r)) for r in rows]
 
-_local_store_singleton = LocalMemoryStore()
+    def list_checkins(self) -> list[CheckIn]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM checkins ORDER BY submitted_at DESC"
+            ).fetchall()
+        return [CheckIn(**dict(r)) for r in rows]
+
+    def create_checkin(self, payload: CheckInCreate) -> CheckIn:
+        now_iso = _utc_now_iso()
+        checkin_id = f"CHK-{uuid4().hex[:6].upper()}"
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM assignments WHERE assignment_id = ?",
+                (payload.assignment_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Assignment '{payload.assignment_id}' not found.")
+
+            assignment = Assignment(**dict(row))
+            cleaned_notes = payload.notes.strip() if payload.notes else None
+
+            checkin = CheckIn(
+                checkin_id=checkin_id,
+                assignment_id=assignment.assignment_id,
+                area_name=assignment.area_name,
+                enumerator_name=assignment.enumerator_name,
+                completed_households=payload.completed_households,
+                total_assigned_households=payload.total_assigned_households,
+                notes=cleaned_notes,
+                attachment_key=payload.attachment_key,
+                submitted_at=now_iso,
+            )
+
+            conn.execute(
+                """
+                INSERT INTO checkins (
+                    checkin_id, assignment_id, area_name, enumerator_name,
+                    completed_households, total_assigned_households,
+                    notes, attachment_key, submitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    checkin.checkin_id,
+                    checkin.assignment_id,
+                    checkin.area_name,
+                    checkin.enumerator_name,
+                    checkin.completed_households,
+                    checkin.total_assigned_households,
+                    checkin.notes,
+                    checkin.attachment_key,
+                    checkin.submitted_at,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO checkins_fts (
+                    checkin_id, assignment_id, area_name, enumerator_name, notes
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    checkin.checkin_id,
+                    checkin.assignment_id,
+                    checkin.area_name,
+                    checkin.enumerator_name,
+                    checkin.notes or "",
+                ),
+            )
+
+            new_status = _compute_status(
+                payload.completed_households,
+                payload.total_assigned_households,
+                assignment.target_completion_pct,
+            )
+            conn.execute(
+                """
+                UPDATE assignments
+                SET completed_households = ?, assigned_households = ?,
+                    status = ?, last_updated = ?
+                WHERE assignment_id = ?
+                """,
+                (
+                    payload.completed_households,
+                    payload.total_assigned_households,
+                    new_status,
+                    now_iso,
+                    assignment.assignment_id,
+                ),
+            )
+        return checkin
+
+    def search_checkins(self, query: str) -> tuple[str, list[CheckIn]]:
+        cleaned = query.strip()
+        if not cleaned:
+            return "sqlite_all", self.list_checkins()
+
+        # Tokenize safely for FTS5 prefix matching (avoids FTS syntax errors on punctuation)
+        tokens = re.findall(r"[A-Za-z0-9_-]+", cleaned)
+        if not tokens:
+            return "sqlite_all", self.list_checkins()
+
+        fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.*
+                FROM checkins c
+                JOIN checkins_fts f ON c.checkin_id = f.checkin_id
+                WHERE checkins_fts MATCH ?
+                ORDER BY c.submitted_at DESC
+                """,
+                (fts_expr,),
+            ).fetchall()
+
+            # Fallback to LIKE for partial substring inside hyphenated IDs (e.g. "203")
+            if not rows:
+                like_pattern = f"%{cleaned}%"
+                rows = conn.execute(
+                    """
+                    SELECT * FROM checkins
+                    WHERE checkin_id LIKE ? OR assignment_id LIKE ?
+                       OR area_name LIKE ? OR enumerator_name LIKE ?
+                       OR COALESCE(notes, '') LIKE ?
+                    ORDER BY submitted_at DESC
+                    """,
+                    (like_pattern,) * 5,
+                ).fetchall()
+
+        return "sqlite_fts5", [CheckIn(**dict(r)) for r in rows]
+
+    def seed_synthetic_data(self) -> tuple[int, int]:
+        with self._connect() as conn:
+            return self._insert_seed_records(conn)
 
 
-def get_data_store(settings: Settings) -> FieldDataStore:
-    """Return either the DynamoDB store or the local in-memory store."""
-    if settings.data_backend.lower() == "aws":
-        return DynamoDBStore(settings)
-    return _local_store_singleton
+def get_data_store(settings: Settings) -> SQLiteFieldStore:
+    """Return the SQLite field data store."""
+    return SQLiteFieldStore(settings.resolved_db_path)

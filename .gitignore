@@ -1,4 +1,4 @@
-# Environment variables (never commit real secrets)
+# Environment variables (NEVER commit real API keys or secrets)
 .env
 .env.*
 !.env.example
@@ -11,6 +11,12 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+
+# Runtime database & uploaded files
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+backend/uploads/
 
 # Node / Next.js
 node_modules/

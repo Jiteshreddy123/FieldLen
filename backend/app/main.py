@@ -1,8 +1,8 @@
-"""FastAPI entrypoint for the FieldLens backend."""
+"""FastAPI entrypoint for the FieldLens backend (SQLite + FTS5 + Disk Uploads + Strands Agents)."""
 
-from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from app.agents.orchestrator import generate_operations_brief
 from app.agents.schemas import (
@@ -16,21 +16,20 @@ from app.models import (
     Assignment,
     CheckIn,
     CheckInCreate,
+    CheckInSearchResponse,
     DashboardSummary,
-    PresignUploadRequest,
-    PresignUploadResponse,
     SeedResponse,
-    UploadVerifyResponse,
+    UploadResponse,
 )
-from app.services.s3_service import create_presigned_upload, verify_uploaded_object
 from app.services.storage import get_data_store
+from app.services.upload_service import resolve_uploaded_file, save_uploaded_file
 
 startup_settings = get_settings()
 
 app = FastAPI(
     title=startup_settings.app_name,
-    version="0.4.0",
-    description="FieldLens MVP API for field operations monitoring and multi-agent briefs.",
+    version="1.0.0",
+    description="FieldLens MVP API with SQLite persistence, FTS5 search, file uploads, and Strands multi-agent briefs.",
 )
 
 app.add_middleware(
@@ -42,118 +41,91 @@ app.add_middleware(
 )
 
 
-def _handle_aws_error(exc: Exception) -> HTTPException:
-    if isinstance(exc, NoCredentialsError):
-        return HTTPException(
-            status_code=503,
-            detail="AWS credentials not found. Configure AWS_PROFILE or switch DATA_BACKEND=local.",
-        )
-    if isinstance(exc, (ClientError, BotoCoreError)):
-        return HTTPException(
-            status_code=502,
-            detail=f"AWS service error: {exc}",
-        )
-    return HTTPException(status_code=500, detail=str(exc))
-
-
 @app.get("/health")
 def health_check() -> dict[str, str]:
-    """Health check endpoint to verify the backend is running."""
+    """Health check endpoint to verify backend status and active components."""
     settings = get_settings()
     return {
         "status": "ok",
         "service": "fieldlens-api",
         "environment": settings.app_env,
-        "data_backend": settings.data_backend,
+        "storage": "sqlite",
         "llm_provider": settings.llm_provider,
     }
 
 
 @app.get("/api/assignments", response_model=list[Assignment])
 def list_assignments() -> list[Assignment]:
-    """Return all field assignments from the active data store."""
-    settings = get_settings()
-    try:
-        return get_data_store(settings).list_assignments()
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
+    """Return all field assignments from SQLite."""
+    return get_data_store(get_settings()).list_assignments()
 
 
 @app.get("/api/checkins", response_model=list[CheckIn])
 def list_checkins() -> list[CheckIn]:
     """Return recent field check-ins sorted newest-first."""
-    settings = get_settings()
-    try:
-        return get_data_store(settings).list_checkins()
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
+    return get_data_store(get_settings()).list_checkins()
 
 
 @app.post("/api/checkins", response_model=CheckIn, status_code=201)
 def create_checkin(payload: CheckInCreate) -> CheckIn:
-    """Persist a new enumerator check-in and update assignment progress."""
-    settings = get_settings()
+    """Persist a new enumerator check-in in SQLite and update assignment progress."""
     try:
-        return get_data_store(settings).create_checkin(payload)
+        return get_data_store(get_settings()).create_checkin(payload)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
 
 
-@app.post("/api/uploads/presign", response_model=PresignUploadResponse)
-def presign_upload(payload: PresignUploadRequest) -> PresignUploadResponse:
-    """Generate a short-lived S3 presigned PUT URL for direct browser uploads."""
-    settings = get_settings()
+@app.get("/api/search", response_model=CheckInSearchResponse)
+def search_field_checkins(q: str = Query(default="", max_length=200)) -> CheckInSearchResponse:
+    """Full-text search across field check-ins using SQLite FTS5."""
+    engine, results = get_data_store(get_settings()).search_checkins(q)
+    return CheckInSearchResponse(
+        query=q.strip(),
+        engine=engine,  # type: ignore[arg-type]
+        total=len(results),
+        results=results,
+    )
+
+
+@app.post("/api/uploads", response_model=UploadResponse, status_code=201)
+async def upload_attachment(
+    assignment_id: str = Form(..., min_length=1),
+    file: UploadFile = File(...),
+) -> UploadResponse:
+    """Upload a real field photo or report to local backend storage."""
     try:
-        return create_presigned_upload(
-            settings=settings,
-            assignment_id=payload.assignment_id,
-            filename=payload.filename,
-            content_type=payload.content_type,
-        )
+        return await save_uploaded_file(get_settings(), assignment_id, file)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
 
 
-@app.get("/api/uploads/verify", response_model=UploadVerifyResponse)
-def verify_upload(key: str = Query(..., min_length=1)) -> UploadVerifyResponse:
-    """Verify via S3 HeadObject whether an uploaded object exists."""
-    settings = get_settings()
+@app.get("/api/uploads/file/{object_key:path}")
+def download_attachment(object_key: str) -> FileResponse:
+    """Serve a previously uploaded attachment file for supervisor inspection."""
     try:
-        return verify_uploaded_object(settings=settings, object_key=key)
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
+        path = resolve_uploaded_file(get_settings(), object_key)
+        return FileResponse(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/seed", response_model=SeedResponse)
 def seed_data() -> SeedResponse:
-    """Seed synthetic assignments and check-ins into the active store."""
-    settings = get_settings()
-    try:
-        assignments_count, checkins_count = get_data_store(
-            settings
-        ).seed_synthetic_data()
-        return SeedResponse(
-            assignments_seeded=assignments_count,
-            checkins_seeded=checkins_count,
-            target_backend=settings.data_backend,
-        )
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
+    """Reset and seed synthetic assignments and check-ins into SQLite."""
+    assignments_count, checkins_count = get_data_store(
+        get_settings()
+    ).seed_synthetic_data()
+    return SeedResponse(
+        assignments_seeded=assignments_count,
+        checkins_seeded=checkins_count,
+        storage="sqlite",
+    )
 
 
 @app.get("/api/summary", response_model=DashboardSummary)
 def get_dashboard_summary() -> DashboardSummary:
-    """Compute deterministic summary KPIs from assignments."""
-    settings = get_settings()
-    try:
-        assignments = get_data_store(settings).list_assignments()
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
-
+    """Compute deterministic summary KPIs from SQLite assignments."""
+    assignments = get_data_store(get_settings()).list_assignments()
     total_assigned = sum(a.assigned_households for a in assignments)
     total_completed = sum(
         min(a.completed_households, a.assigned_households) for a in assignments
@@ -178,19 +150,15 @@ def get_dashboard_summary() -> DashboardSummary:
         overall_completion_pct=overall_pct,
         active_areas=len(assignments),
         delayed_areas=delayed_areas,
-        data_backend=settings.data_backend,
+        storage="sqlite",
     )
 
 
 @app.get("/api/quality-warnings", response_model=list[DataQualityWarning])
 def list_quality_warnings() -> list[DataQualityWarning]:
     """Return deterministic data quality warnings across current assignments and check-ins."""
-    settings = get_settings()
-    try:
-        audit = compute_data_quality_audit(settings)
-        return [DataQualityWarning(**w) for w in audit["warnings"]]
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
+    audit = compute_data_quality_audit(get_settings())
+    return [DataQualityWarning(**w) for w in audit["warnings"]]
 
 
 @app.post("/api/agents/brief", response_model=OperationsBriefResponse)
@@ -198,9 +166,5 @@ def create_operations_brief(
     payload: OperationsBriefRequest | None = None,
 ) -> OperationsBriefResponse:
     """Invoke the Strands multi-agent Orchestrator to generate an operations brief."""
-    settings = get_settings()
     request = payload or OperationsBriefRequest()
-    try:
-        return generate_operations_brief(query=request.query, settings=settings)
-    except (NoCredentialsError, ClientError, BotoCoreError) as exc:
-        raise _handle_aws_error(exc) from exc
+    return generate_operations_brief(query=request.query, settings=get_settings())
